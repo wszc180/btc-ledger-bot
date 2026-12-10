@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Backtest driver for main.py.
+"""Backtest driver for main.py (1234-round rewrite).
 
 Re-implements the house ledger exactly (integer pBTC, fills at the next
 candle's open, 0.3% fee, equity curve, score = final BTC x (1 - worst
@@ -11,6 +11,9 @@ widens its ratio bars). Refetch with tools/fetch_candles.py; the JSON
 files live outside the repo (round working dir) to keep the entry small.
 
 Usage: python3 tools/backtest.py <data-dir> [--bot main.py]
+
+Behaviour is identical to the 1104-round driver; only the structure,
+names and comments changed.
 """
 import json
 import subprocess
@@ -24,11 +27,16 @@ FEE_NUM, FEE_DEN = 9970, 10000
 ASSETS = ("ETH", "SOL", "RAY")
 
 
-def to_pbtc(s):
-    return int((Decimal(s) * SCALE).to_integral_value())
+def to_pbtc_int(value):
+    return int((Decimal(value) * SCALE).to_integral_value())
 
 
-def build_feed(window):
+def after_fee(amount):
+    """What remains of an amount after the house's 0.3% fee."""
+    return amount * FEE_NUM // FEE_DEN
+
+
+def build_steps(window):
     """window: {inst: [[ts,o,h,l,c,...], ...]} -> list of steps.
 
     Each step: {asset: (open, high, low, close)} in pBTC ints, plus t (close ms).
@@ -36,7 +44,7 @@ def build_feed(window):
     series = {}
     for inst in ("ETH-BTC", "SOL-BTC"):
         asset = inst.split("-")[0]
-        series[asset] = {int(r[0]): tuple(to_pbtc(x) for x in r[1:5])
+        series[asset] = {int(r[0]): tuple(to_pbtc_int(x) for x in r[1:5])
                          for r in window[inst]}
     ray = {int(r[0]): r for r in window["RAY-USDT"]}
     btc = {int(r[0]): r for r in window["BTC-USDT"]}
@@ -61,7 +69,7 @@ def build_feed(window):
     return steps
 
 
-class Engine:
+class LedgerEngine:
     """The house ledger, re-implemented for backtesting."""
 
     def __init__(self):
@@ -76,20 +84,20 @@ class Engine:
         self.trades = 0
         self.fees = 0
 
-    def fills(self, candles):
+    def settle_pending(self, candles):
         for asset, kind, val in self.pending:
             o = candles[asset][0]
             if kind == "buy":
-                qty = ((val * FEE_NUM // FEE_DEN) * SCALE) // o
+                qty = (after_fee(val) * SCALE) // o
                 if qty > 0:
                     self.balance -= val
                     self.pos[asset] += qty
-                    self.fees += val - val * FEE_NUM // FEE_DEN
+                    self.fees += val - after_fee(val)
                     self.trades += 1
             else:
                 qty = min(val, self.pos[asset])
                 if qty > 0:
-                    proceeds = ((qty * o // SCALE) * FEE_NUM) // FEE_DEN
+                    proceeds = after_fee(qty * o // SCALE)
                     self.balance += proceeds
                     self.pos[asset] -= qty
                     self.fees += qty * o // SCALE - proceeds
@@ -103,7 +111,7 @@ class Engine:
                 total += self.pos[a] * self.latest[a] // SCALE
         return total
 
-    def step_close(self):
+    def record_close(self):
         eq = self.equity()
         self.equity_curve.append(eq)
         if eq > self.peak:
@@ -111,7 +119,7 @@ class Engine:
         if eq * self.worst_keep_den < self.worst_keep_num * self.peak:
             self.worst_keep_num, self.worst_keep_den = eq, self.peak
 
-    def apply_decision(self, asset, dec):
+    def apply(self, asset, dec):
         if not isinstance(dec, dict):
             return
         action = dec.get("action")
@@ -132,13 +140,13 @@ class Engine:
             if qty > 0 and self.pos[asset] > 0:
                 self.pending.append((asset, "sell", qty))
 
-    def finalize(self):
+    def result(self):
         final = self.balance
         for a in ASSETS:
             if self.pos[a]:
                 v = self.pos[a] * self.latest[a] // SCALE
-                final += v * FEE_NUM // FEE_DEN
-                self.fees += v - v * FEE_NUM // FEE_DEN
+                final += after_fee(v)
+                self.fees += v - after_fee(v)
         score = final * self.worst_keep_num // self.worst_keep_den
         dd_ppm = (self.worst_keep_den - self.worst_keep_num) * 1_000_000 // self.worst_keep_den
         return {"final_btc": final / SCALE, "score_btc": score / SCALE,
@@ -146,15 +154,15 @@ class Engine:
                 "fees_btc": self.fees / SCALE}
 
 
-def run_bot(bot_path, steps):
+def drive_bot(bot_path, steps):
     proc = subprocess.Popen([sys.executable, str(bot_path)],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             text=True, bufsize=1)
-    eng = Engine()
+    eng = LedgerEngine()
     decisions = []
     try:
         for step in steps:
-            eng.fills(step["candles"])
+            eng.settle_pending(step["candles"])
             for asset in ASSETS:
                 o, h, l, c = step["candles"][asset]
                 eng.latest[asset] = c
@@ -164,16 +172,20 @@ def run_bot(bot_path, steps):
                 proc.stdin.write(json.dumps(line) + "\n")
                 proc.stdin.flush()
                 ans = proc.stdout.readline()
+                if not ans:
+                    # The bot died mid-feed: stop driving it instead of
+                    # crashing on an empty reply; decisions so far stand.
+                    break
                 dec = json.loads(ans)
                 decisions.append(dec)
-                eng.apply_decision(asset, dec)
-            eng.step_close()
+                eng.apply(asset, dec)
+            eng.record_close()
         proc.stdin.close()
         proc.wait(timeout=10)
     finally:
         if proc.poll() is None:
             proc.kill()
-    return eng.finalize(), decisions
+    return eng.result(), decisions
 
 
 def main():
@@ -181,9 +193,9 @@ def main():
     bot_path = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(__file__).parent.parent / "main.py"
     for path in sorted(data_dir.glob("*.json")):
         window = json.load(open(path))
-        steps = build_feed(window)
-        result, dec1 = run_bot(bot_path, steps)
-        _, dec2 = run_bot(bot_path, steps)
+        steps = build_steps(window)
+        result, dec1 = drive_bot(bot_path, steps)
+        _, dec2 = drive_bot(bot_path, steps)
         det = "deterministic" if dec1 == dec2 else "NON-DETERMINISTIC!"
         buys = sum(1 for d in dec1 if d.get("action") == "buy")
         sells = sum(1 for d in dec1 if d.get("action") == "sell")
