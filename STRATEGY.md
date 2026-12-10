@@ -59,6 +59,28 @@ Reproduce with `python3 tools/backtest.py ../../backtest-data`
 (run from this directory; data lives outside the repo). The driver runs
 the bot twice per window and reports `deterministic`.
 
+## 1234-round rewrite (behaviour-identical)
+
+`main.py` and `tools/` were restructured in the 1234 round (renamed
+classes and helpers, entry/exit gates split out of the candle loop);
+the strategy, parameters and every decision are unchanged:
+
+- Differential test (`round-1234-1210/difftest_btc.py`): 12 synthetic
+  feeds (seeded random walks, flat/up/down/crash trends, a 1500-step
+  run, empty/blank/malformed input, single-asset) — old and new bots
+  emit byte-identical decisions, with real buys and sells exercised.
+- Real backtest, same four OKX windows: scores unchanged
+  (w1 1.0362, w2 0.9840, w3 1.0000, w4 1.0037; mean 1.0060).
+- Two small hardenings found while rewriting: a candle priced with a
+  JSON boolean is now held instead of being read as 1 pBTC, and the
+  backtest driver stops cleanly if the bot dies mid-feed instead of
+  crashing on an empty reply. Neither changes any decision on a real
+  feed (verified by the differential test).
+- `python3 main.py --self-test` runs the smoke test: noisy uptrend
+  buys after warmup, a crash exits the position, flat prices never
+  trade, malformed lines only hold, and two identical runs decide
+  identically.
+
 ## Honest limits
 
 - w3 scores exactly 1.0 because the slower filter takes **zero trades**

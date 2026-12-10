@@ -20,6 +20,7 @@ changed, so the transcripts of this round account for the code.
 """
 
 import json
+import random
 import sys
 
 ASSETS = ("ETH", "SOL", "RAY")
@@ -312,6 +313,85 @@ class TradingBot:
         return {"action": "sell", "pct": pct}
 
 
+def self_test():
+    """Deterministic smoke test (run with `python3 main.py --self-test`).
+
+    Drives fresh bots on synthetic feeds and asserts the decisions the
+    strategy promises: a steady uptrend buys after warmup, a crash
+    exits, flat prices never trade, malformed lines and boolean prices
+    only ever hold, and two identical runs decide identically. This
+    never touches the graded path: run() is unchanged.
+    """
+    base = 50_000_000_000_000  # 0.05 BTC per ETH, in pBTC
+
+    def feed(prices, asset="ETH", start_t=1_700_000_000_000):
+        return [{"asset": asset, "open": p, "close": p,
+                 "t": start_t + i * 900_000}
+                for i, p in enumerate(prices)]
+
+    def decisions(bot, lines):
+        return [bot.decide(dict(line)) for line in lines]
+
+    # 1. Noisy uptrend (seeded): warmup (45 closes) then at least one
+    # buy. (A monotonic climb never buys: RSI pins at 100, above the
+    # buy gate's 75 — the trend needs pullbacks to stay buyable.)
+    rng = random.Random(1234)
+    price = base
+    up = []
+    for _ in range(400):
+        price = int(price * (1 + rng.uniform(-0.01, 0.025)))
+        up.append(price)
+    bot = TradingBot()
+    ups = decisions(bot, feed(up))
+    assert all(d["action"] == "hold" for d in ups[:44]), "no signal in warmup"
+    assert any(d["action"] == "buy" for d in ups[44:]), "uptrend must buy"
+
+    # 2. Ride the same uptrend until the bot holds a position, then
+    # crash -2% a step: the bot must exit (sell) and never buy the crash.
+    bot = TradingBot()
+    held_at = None
+    for i, line in enumerate(feed(up)):
+        bot.decide(dict(line))
+        if bot.qty["ETH"] > 0:
+            held_at = i
+            break
+    assert held_at is not None, "bot must hold something to crash-test"
+    crash_price = up[held_at]
+    sold = False
+    for j in range(60):
+        crash_price = int(crash_price * 0.98)
+        dec = bot.decide({"asset": "ETH", "open": crash_price,
+                          "close": crash_price,
+                          "t": 1_700_000_000_000 + (held_at + 1 + j) * 900_000})
+        assert dec["action"] != "buy", "never buy a crash"
+        if dec["action"] == "sell":
+            sold = True
+            break
+    assert sold, "crash must exit the position"
+
+    # 3. Flat prices: 120 closes, zero trades.
+    bot = TradingBot()
+    flats = decisions(bot, feed([base] * 120))
+    assert all(d["action"] == "hold" for d in flats), "flat must not trade"
+
+    # 4. Malformed input only ever holds and never raises.
+    bot = TradingBot()
+    junk = [{"asset": "DOGE", "open": 5, "close": 5, "t": 1},
+            {"asset": "ETH", "open": 0, "close": 5, "t": 2},
+            {"asset": "ETH", "open": True, "close": True, "t": True},
+            {"asset": "ETH", "close": 5, "t": 4}]
+    for line in junk:
+        assert bot.decide(dict(line)) == {"action": "hold"}, line
+
+    # 5. Determinism: two fresh bots, same feed, identical decisions.
+    run_a = decisions(TradingBot(), feed(up))
+    run_b = decisions(TradingBot(), feed(up))
+    assert run_a == run_b, "same feed must decide identically"
+
+    print("[self-test] uptrend buys, crash exits, flat holds, "
+          "malformed holds, deterministic — all checks passed")
+
+
 def run():
     bot = TradingBot()
     out = sys.stdout
@@ -332,4 +412,7 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    if "--self-test" in sys.argv:
+        self_test()
+    else:
+        run()

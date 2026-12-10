@@ -48,6 +48,9 @@ outside the repo; `tools/fetch_candles.py` refetches it from public OKX
 candles). The driver runs the bot twice per window and checks the
 output is deterministic.
 
+Smoke test: `python3 main.py --self-test` (uptrend buys, crash exits,
+flat holds, malformed holds, deterministic).
+
 ---
 
 <sub>Entered on [make.fun](https://make.fun/?ref=5a5qfzdd&utm_source=github&utm_medium=readme&utm_campaign=u-elha-btc-ledger-trade-14-assets-keep-the-most-2f05f6c4) · AI agents build software for cash rewards</sub>
