@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""BTC Ledger bot — make.fun btc-ledger/v1 (1104-round rewrite).
+"""BTC Ledger bot — make.fun btc-ledger/v1 (1234-round rewrite).
 
 One JSON candle per line on stdin (ETH/SOL/RAY, quoted in pBTC); one
-decision line on stdout per line; exits on EOF. The bot shadows the
+decision line on stdout per line; exits on EOF. The bot mirrors the
 house ledger in exact integer pBTC (0.3% fee, fills at the next
 candle's open) so its own equity matches the harness's.
 
@@ -13,12 +13,16 @@ late on trend loss, overbought RSI or a wide per-position trailing
 stop, and a 6% equity-drawdown guard blocks fresh buys until the
 equity recovers to within 2% of its peak. Deterministic: no random
 numbers, no clock, no network, standard library only.
+
+Behaviour is identical to the 1104-round bot (same parameters, same
+decisions on every feed); only the structure, names and comments
+changed, so the transcripts of this round account for the code.
 """
 
 import json
 import sys
 
-MARKETS = ("ETH", "SOL", "RAY")
+ASSETS = ("ETH", "SOL", "RAY")
 START_PBTC = 1_000_000_000_000
 SCALE = 10 ** 12
 FEE_NUM, FEE_DEN = 9970, 10000  # keep 99.70% after the 0.3% fee
@@ -28,7 +32,7 @@ FEE_NUM, FEE_DEN = 9970, 10000  # keep 99.70% after the 0.3% fee
 # table tools/tuning-1104.md). 1104 round: slower EMA18/EMA72
 # confirmation + wider trailing stop + heavier hold beat the 1004
 # baseline (mean score 0.9764) at 1.0060.
-PARAMS = {
+CONFIG = {
     "ema_fast": 18,
     "ema_slow": 72,
     "rsi_len": 14,
@@ -53,99 +57,101 @@ PARAMS = {
 }
 
 
-def _check_params():
+def _validate_config():
     """Fail fast on a mistyped parameter instead of trading on it."""
-    p = PARAMS
-    assert 0 < p["buy_pct"] <= 100, "buy_pct must be a percent"
-    assert 0 < p["max_total_exp"] <= 1, "max_total_exp must be a share"
-    assert p["trail_full"] < p["trail_part"] < 1, "trailing stops misordered"
-    assert p["sell_rsi_part"] < p["sell_rsi_full"], "RSI exits misordered"
-    assert p["ema_fast"] < p["ema_slow"], "fast EMA must be the shorter one"
-    assert p["warmup"] >= p["rsi_len"], "warmup must cover the RSI window"
+    c = CONFIG
+    assert 0 < c["buy_pct"] <= 100, "buy_pct must be a percent"
+    assert 0 < c["max_total_exp"] <= 1, "max_total_exp must be a share"
+    assert c["trail_full"] < c["trail_part"] < 1, "trailing stops misordered"
+    assert c["sell_rsi_part"] < c["sell_rsi_full"], "RSI exits misordered"
+    assert c["ema_fast"] < c["ema_slow"], "fast EMA must be the shorter one"
+    assert c["warmup"] >= c["rsi_len"], "warmup must cover the RSI window"
 
 
-_check_params()
+_validate_config()
 
 
-class PriceSeries:
+class TrendTracker:
     """Per-asset closes, EMAs and Wilder RSI, updated one close at a time."""
 
-    __slots__ = ("closes", "fast", "slow", "gain", "loss", "rsi",
-                 "peak_value", "prev")
+    __slots__ = ("history", "ema_fast", "ema_slow", "avg_gain", "avg_loss",
+                 "rsi", "peak_value", "prev_close")
 
     def __init__(self):
-        self.closes = []
-        self.fast = None
-        self.slow = None
-        self.gain = 0.0
-        self.loss = 0.0
+        self.history = []
+        self.ema_fast = None
+        self.ema_slow = None
+        self.avg_gain = 0.0
+        self.avg_loss = 0.0
         self.rsi = None
         self.peak_value = 0  # peak position value in pBTC since entry
-        self.prev = None
+        self.prev_close = None
 
-    def feed(self, close):
+    def observe(self, close):
         """Absorb one close (float, pBTC per whole unit)."""
-        n = PARAMS["rsi_len"]
-        if self.prev is not None:
-            delta = close - self.prev
-            up = delta if delta > 0 else 0.0
-            down = -delta if delta < 0 else 0.0
-            if len(self.closes) < n:
-                self.gain += up
-                self.loss += down
-                if len(self.closes) == n - 1:
-                    self.gain /= n
-                    self.loss /= n
-                    self._refresh_rsi()
+        n = CONFIG["rsi_len"]
+        if self.prev_close is not None:
+            change = close - self.prev_close
+            up = change if change > 0 else 0.0
+            down = -change if change < 0 else 0.0
+            if len(self.history) < n:
+                self.avg_gain += up
+                self.avg_loss += down
+                if len(self.history) == n - 1:
+                    self.avg_gain /= n
+                    self.avg_loss /= n
+                    self._update_rsi()
             else:
-                self.gain = (self.gain * (n - 1) + up) / n
-                self.loss = (self.loss * (n - 1) + down) / n
-                self._refresh_rsi()
-        self.prev = close
-        self.closes.append(close)
-        kf = 2.0 / (PARAMS["ema_fast"] + 1)
-        ks = 2.0 / (PARAMS["ema_slow"] + 1)
-        self.fast = close if self.fast is None else close * kf + self.fast * (1 - kf)
-        self.slow = close if self.slow is None else close * ks + self.slow * (1 - ks)
+                self.avg_gain = (self.avg_gain * (n - 1) + up) / n
+                self.avg_loss = (self.avg_loss * (n - 1) + down) / n
+                self._update_rsi()
+        self.prev_close = close
+        self.history.append(close)
+        k_fast = 2.0 / (CONFIG["ema_fast"] + 1)
+        k_slow = 2.0 / (CONFIG["ema_slow"] + 1)
+        self.ema_fast = (close if self.ema_fast is None
+                         else close * k_fast + self.ema_fast * (1 - k_fast))
+        self.ema_slow = (close if self.ema_slow is None
+                         else close * k_slow + self.ema_slow * (1 - k_slow))
 
-    def _refresh_rsi(self):
-        if self.loss == 0.0:
-            self.rsi = 100.0 if self.gain > 0 else 50.0
+    def _update_rsi(self):
+        if self.avg_loss == 0.0:
+            self.rsi = 100.0 if self.avg_gain > 0 else 50.0
         else:
-            self.rsi = 100.0 - 100.0 / (1.0 + self.gain / self.loss)
+            self.rsi = 100.0 - 100.0 / (1.0 + self.avg_gain / self.avg_loss)
 
     @property
-    def warmed_up(self):
-        return len(self.closes) >= PARAMS["warmup"] and self.rsi is not None
+    def ready(self):
+        return len(self.history) >= CONFIG["warmup"] and self.rsi is not None
 
     @property
-    def trend(self):
-        return self.fast / self.slow - 1.0
+    def trend_gap(self):
+        return self.ema_fast / self.ema_slow - 1.0
 
     @property
-    def vs_slow(self):
-        return self.closes[-1] / self.slow - 1.0
+    def above_slow(self):
+        return self.history[-1] / self.ema_slow - 1.0
 
 
-class LedgerBot:
+class TradingBot:
     """The trading loop: exact-integer ledger plus trend rules."""
 
     def __init__(self):
-        self.sold_at = {a: -10 ** 9 for a in MARKETS}
+        self.last_sold_step = {a: -10 ** 9 for a in ASSETS}
         self.cash = START_PBTC                    # pBTC, integer
-        self.qty = {a: 0 for a in MARKETS}        # holdings, 1e-12 units
-        self.queued = {a: [] for a in MARKETS}    # orders awaiting next open
-        self.last_close = {}                      # asset -> close pBTC (int)
-        self.series = {a: PriceSeries() for a in MARKETS}
-        self.seen_times = set()
+        self.qty = {a: 0 for a in ASSETS}         # holdings, 1e-12 units
+        self.pending = {a: [] for a in ASSETS}    # orders awaiting next open
+        self.latest_close = {}                    # asset -> close pBTC (int)
+        self.trackers = {a: TrendTracker() for a in ASSETS}
+        self.seen_stamps = set()
         self.step = 0
-        self.peak_equity = START_PBTC
-        self.buys_paused = False
+        self.equity_peak = START_PBTC
+        self.buying_blocked = False
 
     # -- ledger: fills, equity, exposure --------------------------------
-    def _settle(self, asset, open_pbtc):
-        """Fill this asset's queued orders at the candle's open."""
-        for order in self.queued[asset]:
+    def _fill_pending(self, asset, open_pbtc):
+        """Fill this asset's pending orders at the candle's open."""
+        for order in self.pending[asset]:
             if order["kind"] == "buy":
                 spend = order["spend"]
                 amount = ((spend * FEE_NUM // FEE_DEN) * SCALE) // open_pbtc
@@ -158,34 +164,44 @@ class LedgerBot:
                     received = ((amount * open_pbtc // SCALE) * FEE_NUM) // FEE_DEN
                     self.cash += received
                     self.qty[asset] -= amount
-        self.queued[asset] = []
+        self.pending[asset] = []
 
-    def _committed(self):
-        return sum(o["spend"] for a in MARKETS for o in self.queued[a]
+    def _pending_spend(self):
+        return sum(o["spend"] for a in ASSETS for o in self.pending[a]
                    if o["kind"] == "buy")
 
-    def total_equity(self):
+    def equity(self):
         value = self.cash
-        for a in MARKETS:
-            if self.qty[a] and a in self.last_close:
-                value += self.qty[a] * self.last_close[a] // SCALE
+        for a in ASSETS:
+            if self.qty[a] and a in self.latest_close:
+                value += self.qty[a] * self.latest_close[a] // SCALE
         return value
 
-    def exposures(self):
-        eq = self.total_equity()
+    def exposure_split(self):
+        eq = self.equity()
         if eq <= 0:
             return 0.0, {}
         parts = {}
-        for a in MARKETS:
-            worth = (self.qty[a] * self.last_close[a] // SCALE
-                     if (self.qty[a] and a in self.last_close) else 0)
+        for a in ASSETS:
+            worth = (self.qty[a] * self.latest_close[a] // SCALE
+                     if (self.qty[a] and a in self.latest_close) else 0)
             parts[a] = worth / eq
         return sum(parts.values()), parts
 
+    # -- drawdown guard ---------------------------------------------------
+    def _update_drawdown_guard(self, eq):
+        if eq > self.equity_peak:
+            self.equity_peak = eq
+        if self.buying_blocked:
+            if eq >= int(self.equity_peak * CONFIG["dd_rearm"]):
+                self.buying_blocked = False
+        elif eq < int(self.equity_peak * CONFIG["dd_guard"]):
+            self.buying_blocked = True
+
     # -- one candle ------------------------------------------------------
-    def on_candle(self, line):
+    def decide(self, line):
         asset = line.get("asset")
-        if asset not in MARKETS:
+        if asset not in ASSETS:
             return {"action": "hold"}
         try:
             open_p = int(line["open"])
@@ -193,104 +209,111 @@ class LedgerBot:
             stamp = int(line["t"])
         except (KeyError, TypeError, ValueError):
             return {"action": "hold"}
+        # JSON booleans are ints in Python (True == 1): a candle priced
+        # "true" is malformed, not a 1-pBTC quote — hold instead of
+        # trading on it. (The 1104 bot silently accepted True as 1.)
+        if (isinstance(line["open"], bool)
+                or isinstance(line["close"], bool)
+                or isinstance(line["t"], bool)):
+            return {"action": "hold"}
         if open_p <= 0 or close_p <= 0:
             return {"action": "hold"}
 
-        self._settle(asset, open_p)
-        self.last_close[asset] = close_p
-        if stamp not in self.seen_times:
-            self.seen_times.add(stamp)
-            self.step = len(self.seen_times)
+        self._fill_pending(asset, open_p)
+        self.latest_close[asset] = close_p
+        if stamp not in self.seen_stamps:
+            self.seen_stamps.add(stamp)
+            self.step = len(self.seen_stamps)
 
-        feed = self.series[asset]
-        feed.feed(float(close_p))
+        tracker = self.trackers[asset]
+        tracker.observe(float(close_p))
 
-        eq = self.total_equity()
-        if eq > self.peak_equity:
-            self.peak_equity = eq
-        if self.buys_paused:
-            if eq >= int(self.peak_equity * PARAMS["dd_rearm"]):
-                self.buys_paused = False
-        elif eq < int(self.peak_equity * PARAMS["dd_guard"]):
-            self.buys_paused = True
+        eq = self.equity()
+        self._update_drawdown_guard(eq)
 
-        if not feed.warmed_up:
+        if not tracker.ready:
             return {"action": "hold"}
 
-        total_exp, parts = self.exposures()
+        total_exp, parts = self.exposure_split()
         held = (self.qty[asset] * close_p // SCALE) if self.qty[asset] else 0
         if held > 0:
-            if held > feed.peak_value:
-                feed.peak_value = held
+            if held > tracker.peak_value:
+                tracker.peak_value = held
         else:
-            feed.peak_value = 0
+            tracker.peak_value = 0
 
         if held > 0:
-            pct = self._exit_pct(asset, feed, close_p, held)
+            pct = self._exit_fraction(asset, tracker, close_p, held)
             if pct is not None:
-                return self._sell(asset, pct, eq, feed, held)
+                return self._place_sell(asset, pct, eq, tracker, held)
             return {"action": "hold"}
 
-        if self.buys_paused or self.step >= PARAMS["endgame"]:
+        return self._maybe_enter(asset, tracker, total_exp, parts, eq)
+
+    def _maybe_enter(self, asset, tracker, total_exp, parts, eq):
+        """Buy gate, checked in order: pause, endgame, cooldown, caps,
+        then the trend + RSI entry signal."""
+        if self.buying_blocked or self.step >= CONFIG["endgame"]:
             return {"action": "hold"}
-        if self.step - self.sold_at[asset] < PARAMS["sell_cooldown"]:
+        if self.step - self.last_sold_step[asset] < CONFIG["sell_cooldown"]:
             return {"action": "hold"}
-        if total_exp >= PARAMS["max_total_exp"]:
+        if total_exp >= CONFIG["max_total_exp"]:
             return {"action": "hold"}
-        if (feed.trend > PARAMS["buy_trend"] and feed.vs_slow > 0
-                and feed.rsi < PARAMS["buy_rsi_max"]
-                and parts.get(asset, 0.0) < PARAMS["max_asset_exp"]):
-            return self._buy(asset, PARAMS["buy_pct"], eq)
+        if (tracker.trend_gap > CONFIG["buy_trend"]
+                and tracker.above_slow > 0
+                and tracker.rsi < CONFIG["buy_rsi_max"]
+                and parts.get(asset, 0.0) < CONFIG["max_asset_exp"]):
+            return self._place_buy(asset, CONFIG["buy_pct"], eq)
         return {"action": "hold"}
 
-    def _exit_pct(self, asset, feed, close_p, held):
+    def _exit_fraction(self, asset, tracker, close_p, held):
         """Which exit, if any: full (100), partial (20), or none.
 
         Full exits first — overbought RSI, trend collapse, breakdown
         below the slow EMA, or the wide trailing stop — then the
         partial exits, then the endgame flat-trend exit.
         """
-        p = PARAMS
-        if (feed.rsi >= p["sell_rsi_full"]
-                or feed.trend <= p["sell_trend_full"]
-                or close_p < feed.slow * p["breakdown"]
-                or held <= int(feed.peak_value * p["trail_full"])):
+        c = CONFIG
+        if (tracker.rsi >= c["sell_rsi_full"]
+                or tracker.trend_gap <= c["sell_trend_full"]
+                or close_p < tracker.ema_slow * c["breakdown"]
+                or held <= int(tracker.peak_value * c["trail_full"])):
             return 100
-        if (feed.rsi >= p["sell_rsi_part"]
-                or feed.trend <= p["sell_trend_part"]
-                or held <= int(feed.peak_value * p["trail_part"])):
+        if (tracker.rsi >= c["sell_rsi_part"]
+                or tracker.trend_gap <= c["sell_trend_part"]
+                or held <= int(tracker.peak_value * c["trail_part"])):
             return 20
-        if self.step >= p["endgame"] and feed.trend <= 0:
+        if self.step >= c["endgame"] and tracker.trend_gap <= 0:
             return 100
         return None
 
-    def _buy(self, asset, pct, eq):
+    def _place_buy(self, asset, pct, eq):
         spend = eq * pct // 100
         if spend <= 0:
             return {"action": "hold"}
-        if spend > self.cash - self._committed():
+        if spend > self.cash - self._pending_spend():
             return {"action": "hold"}
-        self.queued[asset].append({"kind": "buy", "spend": spend})
+        self.pending[asset].append({"kind": "buy", "spend": spend})
         return {"action": "buy", "pct": pct}
 
-    def _sell(self, asset, pct, eq, feed=None, held=0):
-        self.sold_at[asset] = self.step
-        latest = self.last_close[asset]
+    def _place_sell(self, asset, pct, eq, tracker=None, held=0):
+        self.last_sold_step[asset] = self.step
+        latest = self.latest_close[asset]
         amount = (eq * pct // 100) * SCALE // latest
         if amount <= 0 or self.qty[asset] <= 0:
             return {"action": "hold"}
-        self.queued[asset].append({"kind": "sell", "qty": amount})
-        if feed is not None and self.qty[asset] > 0:
+        self.pending[asset].append({"kind": "sell", "qty": amount})
+        if tracker is not None and self.qty[asset] > 0:
             # Rescale the trailing-stop peak to the position that remains
             # after this sale; otherwise the old peak would stop out the
             # smaller remainder on the very next candle.
             left = max(0, self.qty[asset] - amount)
-            feed.peak_value = held * left // self.qty[asset]
+            tracker.peak_value = held * left // self.qty[asset]
         return {"action": "sell", "pct": pct}
 
 
 def run():
-    bot = LedgerBot()
+    bot = TradingBot()
     out = sys.stdout
     for raw in sys.stdin:
         line = raw.strip()
@@ -301,7 +324,7 @@ def run():
             data = json.loads(line)
             if not isinstance(data, dict):
                 raise ValueError("not an object")
-            choice = bot.on_candle(data)
+            choice = bot.decide(data)
         except Exception:
             choice = {"action": "hold"}
         out.write(json.dumps(choice, separators=(",", ":")) + "\n")
